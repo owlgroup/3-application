@@ -1,0 +1,39 @@
+services:
+  survey:
+    image: owlgroup/survey:latest
+    build:
+      context: .
+      dockerfile: Dockerfile.dev
+      args:
+        APP: survey
+        PORT: 5263
+    ports:
+      - "127.0.0.1:5263:5263"
+    init: true
+    restart: unless-stopped
+
+  help-desk:
+    image: owlgroup/help-desk:latest
+    build:
+      context: .
+      dockerfile: Dockerfile.dev
+      args:
+        APP: help-desk
+        PORT: 5264
+    ports:
+      - "127.0.0.1:5264:5264"
+    init: true
+    restart: unless-stopped
+
+  signatures:
+    image: owlgroup/signatures:latest
+    build:
+      context: .
+      dockerfile: Dockerfile.dev
+      args:
+        APP: signatures
+        PORT: 5265
+    ports:
+      - "127.0.0.1:5265:5265"
+    init: true
+    restart: unless-stopped

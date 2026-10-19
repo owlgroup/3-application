@@ -1,0 +1,36 @@
+services:
+  survey:
+    image: owlgroup/survey:latest
+    restart: unless-stopped
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=opt_default
+      - traefik.http.routers.survey.rule=Host(`survey.srv1707839.hstgr.cloud`)
+      - traefik.http.routers.survey.entrypoints=websecure
+      - traefik.http.routers.survey.tls=true
+      - traefik.http.routers.survey.tls.certresolver=letsencrypt
+      - traefik.http.services.survey.loadbalancer.server.port=5263
+
+  help-desk:
+    image: owlgroup/help-desk:latest
+    restart: unless-stopped
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=opt_default
+      - traefik.http.routers.help-desk.rule=Host(`help.srv1707839.hstgr.cloud`)
+      - traefik.http.routers.help-desk.entrypoints=websecure
+      - traefik.http.routers.help-desk.tls=true
+      - traefik.http.routers.help-desk.tls.certresolver=letsencrypt
+      - traefik.http.services.help-desk.loadbalancer.server.port=5264
+
+  signatures:
+    image: owlgroup/signatures:latest
+    restart: unless-stopped
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=opt_default
+      - traefik.http.routers.signatures.rule=Host(`sign.srv1707839.hstgr.cloud`)
+      - traefik.http.routers.signatures.entrypoints=websecure
+      - traefik.http.routers.signatures.tls=true
+      - traefik.http.routers.signatures.tls.certresolver=letsencrypt
+      - traefik.http.services.signatures.loadbalancer.server.port=5265
