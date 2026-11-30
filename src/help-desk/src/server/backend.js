@@ -23,9 +23,31 @@ import { cleanMessage, ticketNumberFrom, cleanSubject } from './email.js';
 const SWEEP_EVERY = 60 * 60 * 1000;
 /** Attachment types served as themselves; every other file is plain bytes. */
 export const SAFE_FILE_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'application/pdf', 'text/plain', 'text/csv', 'application/zip']);
+const PORTAL_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
 /** Most notification emails one desk may send per day, so the help center cannot be used to spam. */
 const DAILY_EMAIL_CAP = 500;
 const SYNC_WINDOW = 400;
+const CUSTOMER_PASSWORD_ITERATIONS = 310_000;
+const CUSTOMER_SESSION_TTL = 30 * 24 * 3600;
+
+async function passwordHash(password, salt, iterations = CUSTOMER_PASSWORD_ITERATIONS) {
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: new TextEncoder().encode(salt), iterations }, key, 256);
+  return [...new Uint8Array(bits)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function sameSecret(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+function checkPassword(password) {
+  if (typeof password !== 'string' || password.length < 12 || password.length > 128) {
+    throw new ValidationError('Use a password between 12 and 128 characters', 'password');
+  }
+}
 
 export function createBackend(options) {
   const store = new Store(options.kv, options.now || (() => Date.now()));
@@ -88,6 +110,54 @@ export function createBackend(options) {
     if (!(await store.allow(key, limit, windowSeconds))) {
       fail(429, 'rate_limited', 'Too many requests. Please wait a few minutes and try again.');
     }
+  }
+
+  function customerSummary(user, auth) {
+    return { id: user.id, name: user.name, email: user.email, mustChangePassword: !!auth?.mustChangePassword };
+  }
+
+  async function customerIdentity(req, p, { required = false, allowPasswordChange = false } = {}) {
+    const header = String(req.headers?.authorization || '');
+    const match = /^Bearer ([a-z0-9]{40,64})$/i.exec(header);
+    if (!match) {
+      if (required || header) fail(401, 'customer_sign_in_required', 'Sign in with your customer account to continue');
+      return null;
+    }
+    const tokenHash = await sha256(match[1]);
+    const session = await store.get(p.K.customerSession(tokenHash));
+    if (!session || session.expiresAt <= store.now()) {
+      fail(401, 'customer_session_expired', 'Your sign-in has expired. Sign in again to continue.');
+    }
+    const [user, auth] = await store.getMany([p.K.user(session.userId), p.K.customerAuth(session.userId)]);
+    if (!user || user.suspended || !auth || auth.version !== session.version) {
+      fail(401, 'customer_session_expired', 'Your sign-in is no longer valid. Sign in again to continue.');
+    }
+    if (auth.mustChangePassword && !allowPasswordChange) {
+      fail(403, 'password_change_required', 'Change your temporary password to continue');
+    }
+    return { user, auth, tokenHash };
+  }
+
+  async function createCustomerSession(K, userId, auth) {
+    const token = secret(48);
+    const tokenHash = await sha256(token);
+    const expiresAt = store.now() + CUSTOMER_SESSION_TTL * 1000;
+    await store.set(K.customerSession(tokenHash), { userId, version: auth.version, expiresAt }, Math.floor(expiresAt / 1000));
+    return { token, expiresAt };
+  }
+
+  async function ensureOrgTicketIndex(K, org) {
+    if (await store.get(K.orgTicketIndexReady(org))) return;
+    let cursor = null;
+    do {
+      const page = await store.page(K.ticketPrefix, { limit: 500, cursor: cursor || undefined });
+      const records = page.items
+        .filter((item) => Number(item.value?.org) === org)
+        .map((item) => ({ key: K.orgTicket(org, item.value.id), value: 1 }));
+      for (let i = 0; i < records.length; i += 100) await store.setMany(records.slice(i, i + 100));
+      cursor = page.cursor;
+    } while (cursor);
+    await store.set(K.orgTicketIndexReady(org), { at: store.now() });
   }
 
   /**
@@ -370,7 +440,10 @@ export function createBackend(options) {
     const fileIds = [...new Set(events.flatMap((e) => (e.value?.attachments || []).map((a) => a?.id)).filter((f) => isId(f, 8, 40)))];
     const files = (await store.getMany(fileIds.map((f) => c.K.file(f)))).filter(Boolean);
     if (env.fs?.delete) await Promise.all(files.map((f) => env.fs.delete(f.path).catch(() => {})));
-    await store.delMany([...events.map((e) => e.key), ...fileIds.map((f) => c.K.file(f)), c.K.requesterTicket(ticket.requester, id), c.K.solved(id)]);
+    await store.delMany([
+      ...events.map((e) => e.key), ...fileIds.map((f) => c.K.file(f)),
+      c.K.requesterTicket(ticket.requester, id), ticket.org ? c.K.orgTicket(ticket.org, id) : null, c.K.solved(id),
+    ].filter(Boolean));
     await store.del(c.K.ticket(id));
     await store.commit(c.K, [], { k: 't', id, v: null, by: c.who.uuid });
     return { ok: true };
@@ -511,6 +584,50 @@ export function createBackend(options) {
     return cleanLine(name, 120).replace(/[\\/:*?"<>|]+/g, '_') || 'file';
   }
 
+  async function sniffImageType(blob) {
+    const bytes = new Uint8Array(await blob.slice(0, 12).arrayBuffer());
+    if (bytes.length >= 8 && [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a].every((b, i) => bytes[i] === b)) return 'image/png';
+    if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg';
+    const text = String.fromCharCode(...bytes);
+    if (text.startsWith('GIF87a') || text.startsWith('GIF89a')) return 'image/gif';
+    if (text.startsWith('RIFF') && text.slice(8, 12) === 'WEBP') return 'image/webp';
+    return null;
+  }
+
+  routes.post('/p/:desk/files', async (req) => {
+    const p = await portalContext(req);
+    const customer = await customerIdentity(req, p);
+    if (p.meta.portal?.signInRequired && !customer) {
+      fail(401, 'customer_sign_in_required', 'Sign in with your customer account to attach an image');
+    }
+    if (!env.fs) fail(501, 'no_files', 'File storage is not available');
+    await rateLimit(p.K, 'portal-upload', ipOf(req), 30, 3600);
+    const blob = req.raw;
+    if (!blob || typeof blob.size !== 'number') throw new ValidationError('Choose an image to upload', 'file');
+    if (blob.size > LIMITS.attachment) throw new ValidationError('Images can be up to 20 MB', 'file');
+    const claimed = cleanLine(req.headers?.['content-type'] || blob.type, 100).split(';')[0].trim().toLowerCase();
+    if (!PORTAL_IMAGE_TYPES.has(claimed) || await sniffImageType(blob) !== claimed) {
+      throw new ValidationError('Use a PNG, JPEG, GIF, or WebP image', 'file');
+    }
+    let name = 'image';
+    try {
+      name = safeName(decodeURIComponent(req.headers?.['x-file-name'] || 'image'));
+    } catch {
+      /* keep default */
+    }
+    const id = randomId(16);
+    const uploadToken = secret(24);
+    const path = `help-desk/${p.desk}/files/${id}/${name}`;
+    const item = await env.fs.write(path, blob, { createMissingParents: true, overwrite: true });
+    const meta = {
+      id, name, size: blob.size, type: claimed, path: item?.path || path,
+      by: customer?.user.id || null, at: store.now(),
+      portalUpload: { tokenHash: await sha256(uploadToken), expiresAt: store.now() + 30 * 60 * 1000 },
+    };
+    await store.set(p.K.file(id), meta);
+    return { id, name, size: blob.size, type: claimed, uploadToken };
+  });
+
   routes.post('/api/d/:desk/files', async (req) => {
     const c = await agentContext(req);
     if (!env.fs) fail(501, 'no_files', 'File storage is not available');
@@ -592,6 +709,30 @@ export function createBackend(options) {
     return { user: await createUser(store, c.K, body, c.actor) };
   });
 
+  routes.post('/api/d/:desk/users/:id/temporary-password', async (req) => {
+    const c = await agentContext(req, { admin: true });
+    const id = num(req.params.id);
+    const user = await store.get(c.K.user(id));
+    if (!user) fail(404, 'not_found', 'That customer no longer exists');
+    if (!user.email) throw new ValidationError('Add an email address before issuing a password', 'email');
+    if (user.suspended) fail(409, 'customer_suspended', 'Unsuspend this customer before issuing a password');
+    await rateLimit(c.K, 'customer-temp-password', `${c.who.uuid}:${id}`, 5, 3600);
+
+    const temporaryPassword = secret(24);
+    const salt = secret(32);
+    const auth = {
+      enabled: true,
+      salt,
+      passwordHash: await passwordHash(temporaryPassword, salt),
+      version: secret(24),
+      iterations: CUSTOMER_PASSWORD_ITERATIONS,
+      mustChangePassword: true,
+      updatedAt: store.now(),
+    };
+    await store.set(c.K.customerAuth(id), auth);
+    return { temporaryPassword };
+  });
+
   routes.post('/api/d/:desk/users/:id', async (req) => {
     const c = await agentContext(req);
     const id = num(req.params.id);
@@ -601,6 +742,9 @@ export function createBackend(options) {
     if ('email' in patch && patch.email !== before.email && patch.email) {
       const other = await store.get(c.K.userByEmail(patch.email));
       if (other && other !== id) fail(409, 'exists', 'Another customer already uses that email address');
+    }
+    if ('email' in patch && patch.email !== before.email) {
+      await store.del(c.K.customerAuth(id));
     }
     const user = await store.update(c.K.user(id), { ...patch, updatedAt: store.now() });
     const records = [];
@@ -617,6 +761,7 @@ export function createBackend(options) {
     if (!user) return { ok: true };
     const page = await store.page(c.K.requesterPrefix(id), { limit: 1 });
     if (page.items.length) fail(409, 'has_tickets', 'This customer has tickets. Delete or reassign them first.');
+    await store.del(c.K.customerAuth(id));
     await store.delMany([user.email ? c.K.userByEmail(user.email) : null, user.puter ? c.K.userByUuid(user.puter) : null].filter(Boolean));
     await store.del(c.K.user(id));
     await store.commit(c.K, [], { k: 'u', id, v: null, by: c.who.uuid });
@@ -902,12 +1047,17 @@ export function createBackend(options) {
 
   /* ------------------------------------------------------- help center */
 
-  function publicTicket(t, meta) {
+  function publicTicket(t, p) {
+    const fields = {};
+    for (const field of p.cfg.fields) {
+      if (field.active && field.portal && t.fields?.[field.id] !== undefined) fields[field.id] = t.fields[field.id];
+    }
     return {
-      id: t.id, subject: t.subject, status: t.status === 'new' ? 'open' : t.status === 'hold' ? 'open' : t.status,
+      id: t.id, subject: t.subject, status: t.status === 'new' ? 'open' : t.status,
       // The rating's comment too, so changing a rating starts from it.
       createdAt: t.createdAt, updatedAt: t.updatedAt, solvedAt: t.solvedAt, csat: t.csat ? { score: t.csat.score, comment: t.csat.comment || '' } : null,
-      csatEnabled: !!meta.csat?.enabled, followUp: t.followUp || null,
+      csatEnabled: !!p.meta.csat?.enabled, followUp: t.followUp || null,
+      portalDescription: t.portalDescription || '', fields,
     };
   }
 
@@ -924,14 +1074,23 @@ export function createBackend(options) {
     };
   }
 
-  /** The requester behind a help center call: a link key or their Puter account. */
+  /** Verify a help center call using its customer account, organization or legacy link key. */
   async function requestAccess(req, p, id) {
     const ticket = await store.get(p.K.ticket(id));
     if (!ticket || ticket.deleted || ticket.spam) fail(404, 'not_found', 'We could not find that request');
+    const customer = await customerIdentity(req, p);
+    if (customer) {
+      if (customer.user.id !== ticket.requester && (!customer.user.org || Number(customer.user.org) !== Number(ticket.org))) {
+        fail(403, 'forbidden', 'This request is not available to your organization');
+      }
+      return { ticket, customer };
+    }
+    const customerAuth = await store.get(p.K.customerAuth(ticket.requester));
+    if (customerAuth?.enabled) fail(401, 'customer_sign_in_required', 'Sign in with the customer account that owns this request');
     const key = String(req.query?.key || req.body?.key || '');
-    if (key && key.length >= 16 && key === ticket.key) return ticket;
+    if (key && key.length >= 16 && key === ticket.key) return { ticket, customer: null };
     const who = await req.who?.().catch(() => null);
-    if (who?.uuid && ticket.submitterPuter && ticket.submitterPuter === who.uuid) return ticket;
+    if (who?.uuid && ticket.submitterPuter && ticket.submitterPuter === who.uuid) return { ticket, customer: null };
     fail(403, 'forbidden', 'This link is not valid for that request');
   }
 
@@ -974,6 +1133,69 @@ export function createBackend(options) {
     return { article: rest, body: body?.html || '' };
   });
 
+  routes.post('/p/:desk/auth/login', async (req) => {
+    const p = await portalContext(req);
+    const email = normEmail(req.body?.email);
+    const password = req.body?.password;
+    if (!email || typeof password !== 'string' || password.length > 128) {
+      fail(401, 'invalid_credentials', 'Email or password is incorrect');
+    }
+    await rateLimit(p.K, 'customer-login-email', email, 10, 600);
+    await rateLimit(p.K, 'customer-login-network', ipOf(req), 60, 600);
+    const user = await findUserByEmail(store, p.K, email);
+    const auth = user ? await store.get(p.K.customerAuth(user.id)) : null;
+    const salt = auth?.salt || secret(24);
+    const derived = await passwordHash(password, salt);
+    if (!user || user.suspended || !auth?.enabled || !sameSecret(derived, auth.passwordHash)) {
+      fail(401, 'invalid_credentials', 'Email or password is incorrect');
+    }
+    const session = await createCustomerSession(p.K, user.id, auth);
+    return { token: session.token, expiresAt: session.expiresAt, customer: customerSummary(user, auth) };
+  });
+
+  routes.post('/p/:desk/auth/change-password', async (req) => {
+    const p = await portalContext(req);
+    const customer = await customerIdentity(req, p, { required: true, allowPasswordChange: true });
+    const currentPassword = req.body?.currentPassword;
+    if (typeof currentPassword !== 'string' || currentPassword.length > 128) {
+      throw new ValidationError('Enter your current password', 'currentPassword');
+    }
+    checkPassword(req.body?.password);
+    await rateLimit(p.K, 'customer-password-change', customer.user.id, 10, 3600);
+    const currentHash = await passwordHash(currentPassword, customer.auth.salt);
+    if (!sameSecret(currentHash, customer.auth.passwordHash)) {
+      fail(400, 'invalid_current_password', 'Your current password is incorrect');
+    }
+    const salt = secret(32);
+    const auth = {
+      ...customer.auth,
+      salt,
+      passwordHash: await passwordHash(req.body.password, salt),
+      version: secret(24),
+      mustChangePassword: false,
+      updatedAt: store.now(),
+    };
+    if (req.body.password === currentPassword) {
+      fail(400, 'password_reused', 'Choose a password different from your current password');
+    }
+    await store.set(p.K.customerAuth(customer.user.id), auth);
+    const session = await createCustomerSession(p.K, customer.user.id, auth);
+    return { token: session.token, expiresAt: session.expiresAt, customer: customerSummary(customer.user, auth) };
+  });
+
+  routes.get('/p/:desk/auth/account', async (req) => {
+    const p = await portalContext(req);
+    const customer = await customerIdentity(req, p, { required: true, allowPasswordChange: true });
+    return { customer: customerSummary(customer.user, customer.auth) };
+  });
+
+  routes.post('/p/:desk/auth/logout', async (req) => {
+    const p = await portalContext(req);
+    const match = /^Bearer ([a-z0-9]{40,64})$/i.exec(String(req.headers?.authorization || ''));
+    if (match) await store.del(p.K.customerSession(await sha256(match[1])));
+    return { ok: true };
+  });
+
   routes.post('/p/:desk/articles/:id/vote', async (req) => {
     const p = await portalContext(req);
     const id = num(req.params.id);
@@ -984,15 +1206,45 @@ export function createBackend(options) {
     return { up: next.up || 0, down: next.down || 0 };
   });
 
+  async function portalAttachments(p, input) {
+    if (input === undefined) return [];
+    if (!Array.isArray(input) || input.length > LIMITS.attachmentsPerComment) {
+      throw new ValidationError(`Attach up to ${LIMITS.attachmentsPerComment} images`, 'attachments');
+    }
+    if (input.some((a) => !isId(a?.id, 8, 40))) {
+      throw new ValidationError('An image upload expired or is unavailable. Attach it again.', 'attachments');
+    }
+    const metas = await store.getMany(input.map((a) => p.K.file(a.id)));
+    const attachments = [];
+    for (let i = 0; i < input.length; i++) {
+      const meta = metas[i];
+      const upload = meta?.portalUpload;
+      const token = input[i].uploadToken;
+      if (
+        !upload || upload.expiresAt <= store.now()
+        || typeof token !== 'string' || !/^[a-z0-9]{24}$/.test(token)
+        || !sameSecret(upload.tokenHash, await sha256(token))
+        || !PORTAL_IMAGE_TYPES.has(meta.type)
+      ) {
+        throw new ValidationError('An image upload expired or is unavailable. Attach it again.', 'attachments');
+      }
+      attachments.push({ id: meta.id, name: meta.name, size: meta.size, type: meta.type });
+    }
+    return attachments;
+  }
+
   routes.post('/p/:desk/requests', async (req) => {
     const p = await portalContext(req);
     const body = req.body || {};
+    const customer = await customerIdentity(req, p);
     const who = await req.who?.().catch(() => null);
-    if (p.meta.portal?.signInRequired && !who?.uuid) fail(401, 'unauthorized', 'Sign in to send a request');
+    if (p.meta.portal?.signInRequired && !customer) {
+      fail(401, 'customer_sign_in_required', 'Sign in with the customer account provided by the help desk to send a request');
+    }
     await rateLimit(p.K, 'req', ipOf(req), 10, 3600);
-    const email = normEmail(body.email);
+    const email = customer?.user.email || normEmail(body.email);
     if (!email) throw new ValidationError('Enter a valid email address so we can reply', 'email');
-    const name = cleanLine(body.name, LIMITS.name) || email.split('@')[0];
+    const name = customer?.user.name || cleanLine(body.name, LIMITS.name) || email.split('@')[0];
     const description = cleanText(body.description, 20000).trim();
     if (!description) throw new ValidationError('Describe your request', 'description');
     // Checked before a customer is created for a new address.
@@ -1001,10 +1253,11 @@ export function createBackend(options) {
     if (body.fields !== undefined && (!body.fields || typeof body.fields !== 'object')) throw new ValidationError('The request fields are not valid', 'fields');
     const missing = portalFields.find((f) => f.required && cleanFieldValue(f, body.fields?.[f.id]) === undefined);
     if (missing) throw new ValidationError(`${missing.title} is required`, `field:${missing.id}`);
-    let requester = await findUserByEmail(store, p.K, email);
+    const imageAttachments = await portalAttachments(p, body.attachments);
+    let requester = customer?.user || await findUserByEmail(store, p.K, email);
     // Anyone can type any address, so a request filed under a customer who
     // already exists is marked for agents as coming from an unverified sender.
-    const unverified = !!requester;
+    const unverified = !customer && !!requester;
     if (!requester) requester = await createUser(store, p.K, { name, email }, { type: 'customer', id: null });
     const actor = { type: 'customer', id: null, userId: requester.id, name: requester.name };
     const fields = {};
@@ -1014,50 +1267,105 @@ export function createBackend(options) {
     const res = await createTicket(env, p.desk, p, {
       subject: body.subject,
       requester: requester.id,
-      comment: { html: textToHtml(description), public: true },
+      comment: { html: textToHtml(description), public: true, attachments: imageAttachments },
+      portalDescription: description,
       via: 'portal',
       fields,
       unverified,
-      submitterPuter: who?.uuid || null,
+      submitterPuter: customer ? null : who?.uuid || null,
       // Accepted as usual so a suspended sender learns nothing, but filed as spam.
       spam: !!requester.suspended,
     }, actor);
     if (requester.suspended) return { id: null, key: null, accepted: true };
-    return { id: res.ticket.id, key: res.ticket.key };
+    return customer ? { id: res.ticket.id } : { id: res.ticket.id, key: res.ticket.key };
   });
 
   routes.get('/p/:desk/requests/:id', async (req) => {
     const p = await portalContext(req);
     const id = num(req.params.id);
-    const ticket = await requestAccess(req, p, id);
+    const { ticket } = await requestAccess(req, p, id);
     const [events, requester] = await Promise.all([ticketEvents(store, p.K, id), store.get(p.K.user(ticket.requester))]);
     const hideCustomer = !!ticket.unverified;
     return {
-      ticket: publicTicket(ticket, p.meta),
+      ticket: publicTicket(ticket, p),
       requester: requester ? { name: hideCustomer ? '' : requester.name, email: requester.email } : null,
       events: events.filter((e) => e.kind === 'comment' && e.public).map((e) => publicEvent(e, p.members, { hideCustomer })),
+    };
+  });
+
+  routes.post('/p/:desk/requests/:id/edit', async (req) => {
+    const p = await portalContext(req);
+    const id = num(req.params.id);
+    const { ticket, customer } = await requestAccess(req, p, id);
+    if (!['new', 'open'].includes(ticket.status)) {
+      fail(409, 'edit_locked', 'Only Open requests can be edited. Reply and ask the help desk team to reopen it.');
+    }
+    await rateLimit(p.K, 'request-edit', `${ipOf(req)}:${id}`, 10, 3600);
+    const body = req.body || {};
+    const subject = cleanLine(body.subject, LIMITS.subject);
+    if (!subject) throw new ValidationError('Add a subject', 'subject');
+    const description = cleanText(body.description, 20000).trim();
+    if (!description) throw new ValidationError('Describe your request', 'description');
+    if (body.fields !== undefined && (!body.fields || typeof body.fields !== 'object' || Array.isArray(body.fields))) {
+      throw new ValidationError('The request fields are not valid', 'fields');
+    }
+    const values = body.fields || {};
+    const portalFields = p.cfg.fields.filter((field) => field.active && field.portal);
+    const allowed = new Set(portalFields.map((field) => field.id));
+    if (Object.keys(values).some((field) => !allowed.has(field))) {
+      throw new ValidationError('Only help center fields can be changed', 'fields');
+    }
+    const fields = { ...(ticket.fields || {}) };
+    for (const field of portalFields) {
+      if (!(field.id in values)) {
+        if (field.required && cleanFieldValue(field, fields[field.id]) === undefined) {
+          throw new ValidationError(`${field.title} is required`, `field:${field.id}`);
+        }
+        continue;
+      }
+      const value = cleanFieldValue(field, values[field.id]);
+      if (field.required && value === undefined) throw new ValidationError(`${field.title} is required`, `field:${field.id}`);
+      if (value === undefined) delete fields[field.id];
+      else fields[field.id] = value;
+    }
+    const requester = customer?.user || await store.get(p.K.user(ticket.requester));
+    if (requester?.suspended) fail(403, 'customer_suspended', 'This customer account cannot edit requests');
+    const actor = { type: 'customer', id: null, userId: requester?.id || ticket.requester, name: requester?.name || 'Customer' };
+    const result = await updateTicket(env, p.desk, p, id, {
+      system: { subject, fields },
+      comment: { html: textToHtml(description), public: true },
+      portalDescription: description,
+      portalEdit: true,
+    }, actor);
+    const hideCustomer = !!ticket.unverified;
+    return {
+      ticket: publicTicket(result.ticket, p),
+      events: result.events.filter((event) => event.kind === 'comment').map((event) => publicEvent(event, p.members, { hideCustomer })),
     };
   });
 
   routes.post('/p/:desk/requests/:id/comments', async (req) => {
     const p = await portalContext(req);
     const id = num(req.params.id);
-    const ticket = await requestAccess(req, p, id);
+    const { ticket, customer } = await requestAccess(req, p, id);
     await rateLimit(p.K, 'reply', ipOf(req), 60, 3600);
     const text = cleanText(req.body?.body, 20000).trim();
-    if (!text) throw new ValidationError('Write a reply first', 'body');
+    const attachments = await portalAttachments(p, req.body?.attachments);
+    if (!text && !attachments.length) throw new ValidationError('Write a reply or attach an image first', 'body');
     const requester = await store.get(p.K.user(ticket.requester));
-    // Like new requests, a suspended customer's reply is accepted quietly and
-    // dropped: it must not reopen the ticket or start a follow-up.
-    if (requester?.suspended) return { ticket: publicTicket(ticket, p.meta) };
-    const actor = { type: 'customer', id: null, userId: ticket.requester, name: requester?.name || 'Customer' };
+    // A suspended requester using a legacy link cannot reopen a ticket or
+    // start a follow-up; active organization members still can.
+    const actorUser = customer?.user || requester;
+    if (actorUser?.suspended) return { ticket: publicTicket(ticket, p) };
+    const actor = { type: 'customer', id: null, userId: actorUser?.id || ticket.requester, name: actorUser?.name || 'Customer' };
     if (ticket.status === 'closed') {
       // A closed request takes no more replies; the reply opens a follow-up.
       const res = await createTicket(env, p.desk, p, {
         subject: ticket.subject.startsWith('Re: ') ? ticket.subject : `Re: ${ticket.subject}`,
         requester: ticket.requester,
-        comment: { html: textToHtml(`${text}\n\n(Follow-up to request #${ticket.id})`), public: true },
+        comment: { html: textToHtml(`${text}${text ? '\n\n' : ''}(Follow-up to request #${ticket.id})`), public: true, attachments },
         via: 'portal',
+        portalDescription: text,
         tags: ['follow_up'],
         submitterPuter: ticket.submitterPuter,
         unverified: ticket.unverified,
@@ -1066,50 +1374,75 @@ export function createBackend(options) {
       await store.commit(p.K, [], { k: 't', id, v: original, by: null });
       return { followUp: { id: res.ticket.id, key: res.ticket.key } };
     }
-    const res = await updateTicket(env, p.desk, p, id, { comment: { html: textToHtml(text), public: true } }, actor);
-    return { ticket: publicTicket(res.ticket, p.meta) };
+    const res = await updateTicket(env, p.desk, p, id, {
+      comment: { html: textToHtml(text), public: true, attachments },
+      preserveStatus: true,
+    }, actor);
+    return { ticket: publicTicket(res.ticket, p) };
   });
 
   routes.post('/p/:desk/requests/:id/solve', async (req) => {
     const p = await portalContext(req);
     const id = num(req.params.id);
-    const ticket = await requestAccess(req, p, id);
-    if (ticket.status === 'solved' || ticket.status === 'closed') return { ticket: publicTicket(ticket, p.meta) };
+    const { ticket, customer } = await requestAccess(req, p, id);
+    if (ticket.status === 'solved' || ticket.status === 'closed') return { ticket: publicTicket(ticket, p) };
     const requester = await store.get(p.K.user(ticket.requester));
-    const actor = { type: 'customer', id: null, userId: ticket.requester, name: requester?.name || 'Customer' };
+    const actorUser = customer?.user || requester;
+    const actor = { type: 'customer', id: null, userId: actorUser?.id || ticket.requester, name: actorUser?.name || 'Customer' };
     const res = await updateTicket(env, p.desk, p, id, { system: { status: 'solved' } }, actor);
-    return { ticket: publicTicket(res.ticket, p.meta) };
+    return { ticket: publicTicket(res.ticket, p) };
   });
 
   routes.post('/p/:desk/requests/:id/rate', async (req) => {
     const p = await portalContext(req);
     if (!p.meta.csat?.enabled) fail(404, 'not_found', 'Ratings are turned off');
     const id = num(req.params.id);
-    const ticket = await requestAccess(req, p, id);
+    const { ticket, customer } = await requestAccess(req, p, id);
     if (!['solved', 'closed'].includes(ticket.status)) fail(409, 'not_solved', 'You can rate a request once it is solved');
     const score = req.body?.score === 'bad' ? 'bad' : 'good';
     const comment = cleanText(req.body?.comment, 2000);
     // The same rating again changes nothing and writes nothing.
-    if (ticket.csat && ticket.csat.score === score && (ticket.csat.comment || '') === comment) return { ticket: publicTicket(ticket, p.meta) };
+    if (ticket.csat && ticket.csat.score === score && (ticket.csat.comment || '') === comment) return { ticket: publicTicket(ticket, p) };
     await rateLimit(p.K, 'rate', `${ipOf(req)}:${id}`, 5, 3600);
     const now = store.now();
     const csat = { score, comment, at: now };
     const requester = await store.get(p.K.user(ticket.requester));
-    const actor = { type: 'customer', id: null, userId: ticket.requester, name: requester?.name || 'Customer' };
+    const actorUser = customer?.user || requester;
+    const actor = { type: 'customer', id: null, userId: actorUser?.id || ticket.requester, name: actorUser?.name || 'Customer' };
     // Through the usual update, so triggers on satisfaction run and notify.
     const res = await updateTicket(env, p.desk, p, id, { csat }, actor);
-    return { ticket: publicTicket(res.ticket, p.meta) };
+    return { ticket: publicTicket(res.ticket, p) };
   });
 
   routes.get('/p/:desk/mine', async (req) => {
     const p = await portalContext(req);
+    const customer = await customerIdentity(req, p, { required: !!p.meta.portal?.signInRequired });
+    if (customer) {
+      const org = Number(customer.user.org) || null;
+      let keys;
+      if (org) {
+        await ensureOrgTicketIndex(p.K, org);
+        keys = await store.keysUnder(p.K.orgTicketPrefix(org), { max: 10000 });
+      } else {
+        keys = await store.keysUnder(p.K.requesterPrefix(customer.user.id), { max: 500 });
+      }
+      const ids = keys.map(idFromKey).filter(Boolean);
+      const tickets = await store.getMany(ids.map((i) => p.K.ticket(i)));
+      return {
+        requests: tickets.filter((t) => t && !t.deleted && !t.spam && (org ? t.org === org : t.requester === customer.user.id))
+          .map((t) => publicTicket(t, p)).sort((a, b) => b.updatedAt - a.updatedAt),
+      };
+    }
+    if (p.meta.portal?.signInRequired) {
+      fail(401, 'customer_sign_in_required', 'Sign in with your customer account to see your requests');
+    }
     const who = await identity(req);
     const keys = await store.keysUnder(p.K.submitterPrefix(who.uuid), { max: 500 });
     const ids = keys.map(idFromKey).filter(Boolean);
     const tickets = await store.getMany(ids.map((i) => p.K.ticket(i)));
     return {
       // The index can outlive a change of requester; the ticket has the final say.
-      requests: tickets.filter((t) => t && !t.deleted && !t.spam && t.submitterPuter === who.uuid).map((t) => ({ ...publicTicket(t, p.meta), key: t.key })).sort((a, b) => b.updatedAt - a.updatedAt),
+      requests: tickets.filter((t) => t && !t.deleted && !t.spam && t.submitterPuter === who.uuid).map((t) => ({ ...publicTicket(t, p), key: t.key })).sort((a, b) => b.updatedAt - a.updatedAt),
     };
   });
 

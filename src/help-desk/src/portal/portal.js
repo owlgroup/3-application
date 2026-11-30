@@ -1,17 +1,17 @@
 /**
  * The public help center of one help desk, at #/help/<server>/<desk>/...
- * Customers search and read published articles, send requests, and follow
- * up on them. No Puter account is needed; requests sent from this device are
- * remembered here, and visitors signed in to Puter also see the requests
- * linked to their account.
+ * Customers search and read published articles, then sign in to submit and
+ * follow up on requests when the desk requires a customer account.
  *
  *   /                    home: search, promoted articles, categories
  *   /search?q=           article search
  *   /sections/<id>       articles in a section
  *   /articles/<id>       one article
  *   /new                 submit a request
+ *   /login               customer sign in
+ *   /change-password     replace a temporary password
  *   /requests            my requests
- *   /requests/<id>?key=  one request: conversation, reply, solve, rate
+ *   /requests/<id>?key=  one request: conversation, edit while open, reply, solve, rate
  */
 import { openBlob } from '../ui/files.js';
 import './portal.css';
@@ -26,17 +26,52 @@ import { onRoute, go, parse } from '../ui/router.js';
 import { sanitizeHtml } from '../shared/html.js';
 import { initials, isEmail, LIMITS } from '../shared/model.js';
 import { PortalApi, PortalError, savedRequests, saveRequest, keyFor, searchArticles } from '../client/portal-api.js';
-import { sdk, isSignedIn, currentUser, signIn } from '../client/puter.js';
+import { sdk, isSignedIn, currentUser } from '../client/puter.js';
 
 export const PUBLIC_STATUS = {
-  open: { label: 'Open', hint: 'We are working on it' },
-  pending: { label: 'Awaiting your reply', hint: 'We need more information from you' },
-  solved: { label: 'Solved', hint: 'Reply if you still need help' },
-  closed: { label: 'Closed', hint: 'Replying opens a follow-up request' },
+  open: { label: 'Open', hint: 'Your request is open', className: 'open' },
+  pending: { label: 'InProgress', hint: 'Your request is being reviewed', className: 'pending' },
+  hold: { label: 'InProgress', hint: 'Your request is being reviewed', className: 'pending' },
+  solved: { label: 'Done', hint: 'This request is complete', className: 'solved' },
+  closed: { label: 'Done', hint: 'This request is complete. A reply starts a follow-up.', className: 'solved' },
 };
 
 const ME_KEY = 'help-desk:portal:me';
 const VOTE_KEY = 'help-desk:portal:votes';
+const IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+
+function portalFieldControl(f, initialValue = '') {
+  const id = uid(`f-${f.id}`);
+  let control;
+  let get;
+  if (f.type === 'dropdown') {
+    control = h(`select#${id}.input`, h('option', { value: '' }, 'Choose'), (f.options || []).map((o) => h('option', { value: o.value }, o.label)));
+    control.value = initialValue ?? '';
+    get = () => control.value;
+  } else if (f.type === 'checkbox') {
+    control = h(`input#${id}`, { type: 'checkbox', checked: initialValue === true });
+    get = () => (control.checked ? true : '');
+    const err = h('p.field-error', { role: 'alert' });
+    return {
+      f, get, err, control,
+      el: h('div.field', h('label.checkbox', control, f.title, f.required ? h('span.req', { 'aria-hidden': 'true' }, '*') : null), f.desc ? h('p.field-hint', f.desc) : null, err),
+    };
+  } else if (f.type === 'textarea') {
+    control = h(`textarea#${id}.textarea`, { rows: 3 }, initialValue ?? '');
+    get = () => control.value.trim();
+  } else {
+    control = h(`input#${id}.input`, {
+      type: f.type === 'number' ? 'number' : f.type === 'date' ? 'date' : 'text',
+      value: initialValue ?? '',
+    });
+    get = () => control.value.trim();
+  }
+  const err = h('p.field-error', { role: 'alert' });
+  return {
+    f, get, err, control,
+    el: h('div.field', h('label.field-label', { for: id }, f.title, f.required ? h('span.req', { 'aria-hidden': 'true' }, '*') : null), control, f.desc ? h('p.field-hint', f.desc) : null, err),
+  };
+}
 
 function readJson(key, fallback) {
   try {
@@ -131,6 +166,8 @@ export function mountPortal(root, route) {
   let articles = null;
   let articlesPromise = null;
   let cleanup = null;
+  let unroute = null;
+  let account = null;
 
   /* ----------------------------------------------------------- frame */
   const brandEl = h('a.hc-brand', { href: link() });
@@ -168,9 +205,24 @@ export function mountPortal(root, route) {
       { label: 'Help center home', icon: 'house', run: () => nav('') },
       { label: 'Submit a request', icon: 'send', run: () => nav('/new') },
       { label: 'My requests', icon: 'inbox', run: () => nav('/requests') },
+      api.hasCustomerSession()
+        ? { label: 'Sign out', icon: 'log-out', run: signOut }
+        : { label: 'Customer sign in', icon: 'log-in', run: () => nav('/login') },
       { separator: true },
       { label: 'Appearance', icon: 'monitor', run: () => setTimeout(() => openThemeMenu(menuBtn), 0) },
     ], { align: 'end', label: 'Menu' });
+  }
+
+  async function signOut() {
+    try {
+      await api.logout();
+    } catch (e) {
+      toastError(e);
+      api.clearCustomerToken();
+    } finally {
+      account = null;
+      nav('/login');
+    }
   }
 
   function paintChrome(current) {
@@ -181,12 +233,13 @@ export function mountPortal(root, route) {
     clear(navEl);
     const navLink = (href, label, key, glyph) => h('a.hc-nav-link', { href: link(href), 'aria-current': current === key ? 'page' : undefined }, icon(glyph, { size: 16 }), label);
     navEl.append(navLink('/requests', 'My requests', 'requests', 'inbox'), h('a.btn.btn-primary.hc-cta', { href: link('/new'), 'aria-current': current === 'new' ? 'page' : undefined }, 'Submit a request'));
+    if (api.hasCustomerSession()) {
+      navEl.append(h('button.hc-nav-link.hc-account-link', { type: 'button', onclick: signOut }, account?.name || 'Sign out'));
+    } else navEl.append(navLink('/login', 'Sign in', 'login', 'log-in'));
     clear(footer);
     footer.append(h('div.hc-footer-inner',
       h('span', info?.name ? `${info.name} help center` : 'Help center'),
       h('span.spacer'),
-      h('a', { href: `${location.pathname}${location.search}#/home` }, 'Agent sign in'),
-      h('span.subtle', '·'),
       h('span', 'Powered by ', h('a', { href: 'https://developer.puter.com', target: '_blank', rel: 'noopener' }, 'Puter'))));
     paintTheme();
   }
@@ -297,14 +350,14 @@ export function mountPortal(root, route) {
 
   function errorView(e) {
     const status = e?.status;
-    const title = status === 404 ? 'We could not find that page' : status === 403 ? 'This link is not valid' : status === 429 ? 'Please slow down' : status === 0 ? 'You seem to be offline' : 'Something went wrong';
+    const title = status === 404 ? 'We could not find that page' : status === 401 ? 'Sign in to continue' : status === 403 ? 'This link is not valid' : status === 429 ? 'Please slow down' : status === 0 ? 'You seem to be offline' : 'Something went wrong';
     const text = status === 403
       ? 'The request link may be incomplete or out of date. Open the latest link from your email, or check My requests.'
       : e?.message || 'Please try again in a moment.';
     return h('div.hc-container.hc-narrow', h('div.hc-error',
       h('div.hc-error-icon', icon(status === 0 ? 'wifi-off' : status === 403 ? 'lock' : 'circle-question-mark', { size: 24 })),
       h('h1', title), h('p', text),
-      h('div.row', h('a.btn', { href: link() }, 'Help center home'), status === 403 ? h('a.btn', { href: link('/requests') }, 'My requests') : null)));
+      h('div.row', h('a.btn', { href: link() }, 'Help center home'), status === 401 ? h('a.btn.btn-primary', { href: link('/login') }, 'Customer sign in') : status === 403 ? h('a.btn', { href: link('/requests') }, 'My requests') : null)));
   }
 
   /* ----------------------------------------------------------- pages */
@@ -455,45 +508,144 @@ export function mountPortal(root, route) {
           related.length ? h('section', h('h2', 'Related articles'), h('ul.hc-article-list.compact', related.map((x) => articleItem(x)))) : null))));
   }
 
+  async function pageLogin() {
+    const out = view;
+    setTitle(out, 'Customer sign in');
+    const emailId = uid('account-email');
+    const passwordId = uid('account-password');
+    const error = h('p.field-error', { role: 'alert', 'aria-live': 'polite' });
+    const email = h(`input#${emailId}.input`, { type: 'email', autocomplete: 'username', maxlength: 254, required: true });
+    const password = h(`input#${passwordId}.input`, { type: 'password', autocomplete: 'current-password', required: true });
+    const submit = h('button.btn.btn-primary.btn-lg', { type: 'submit' }, 'Sign in');
+    const formEl = h('form.hc-form', { novalidate: true, onsubmit: (e) => { e.preventDefault(); signInCustomer(); } },
+      h('div.field', h('label.field-label', { for: emailId }, 'Email'), email),
+      h('div.field', h('label.field-label', { for: passwordId }, 'Password'), password),
+      error,
+      h('div.hc-form-foot', h('span.hc-muted', 'Customer accounts are created by your help desk administrator.'), submit));
+    out.append(h('div.hc-container.hc-narrow.hc-page.hc-auth',
+      crumbs([{ label: 'Help center', href: link() }, { label: 'Sign in' }]),
+      h('h1', 'Customer sign in'),
+      h('p.hc-lead', 'Sign in to create requests and see requests from your organization.'),
+      h('div.hc-card', formEl)));
+
+    async function signInCustomer() {
+      error.textContent = '';
+      if (!email.value.trim() || !password.value) {
+        error.textContent = 'Enter your email and password.';
+        return;
+      }
+      submit.disabled = true;
+      submit.textContent = 'Signing in…';
+      try {
+        const result = await api.login(email.value.trim(), password.value);
+        account = result.customer;
+        nav(account.mustChangePassword ? '/change-password' : '/requests');
+      } catch (e) {
+        error.textContent = e.message || 'Could not sign in.';
+        password.focus();
+      } finally {
+        submit.disabled = false;
+        submit.textContent = 'Sign in';
+      }
+    }
+  }
+
+  async function pageChangePassword() {
+    const out = view;
+    setTitle(out, 'Change temporary password');
+    const currentId = uid('current-password');
+    const passwordId = uid('account-password');
+    const confirmId = uid('account-confirm');
+    const error = h('p.field-error', { role: 'alert', 'aria-live': 'polite' });
+    const currentPassword = h(`input#${currentId}.input`, { type: 'password', autocomplete: 'current-password', required: true });
+    const password = h(`input#${passwordId}.input`, { type: 'password', autocomplete: 'new-password', minlength: 12, maxlength: 128, required: true });
+    const confirm = h(`input#${confirmId}.input`, { type: 'password', autocomplete: 'new-password', minlength: 12, maxlength: 128, required: true });
+    const submit = h('button.btn.btn-primary.btn-lg', { type: 'submit' }, 'Change password');
+    const formEl = h('form.hc-form', { novalidate: true, onsubmit: (e) => { e.preventDefault(); changePassword(); } },
+      h('div.field', h('label.field-label', { for: currentId }, 'Temporary password'), currentPassword),
+      h('div.field', h('label.field-label', { for: passwordId }, 'Password'), password, h('p.field-hint', 'Use 12 to 128 characters.')),
+      h('div.field', h('label.field-label', { for: confirmId }, 'Confirm password'), confirm),
+      error,
+      h('div.hc-form-foot', h('span.hc-muted', 'Choose a new password to continue.'), submit));
+    out.append(h('div.hc-container.hc-narrow.hc-page.hc-auth',
+      crumbs([{ label: 'Help center', href: link() }, { label: 'Change password' }]),
+      h('h1', 'Change your temporary password'),
+      h('p.hc-lead', 'Your administrator provided a temporary password. Replace it before continuing.'),
+      h('div.hc-card', formEl)));
+
+    async function changePassword() {
+      error.textContent = '';
+      if (!currentPassword.value) {
+        error.textContent = 'Enter your temporary password.';
+        currentPassword.focus();
+        return;
+      }
+      if (password.value.length < 12 || password.value.length > 128) {
+        error.textContent = 'Use a password between 12 and 128 characters.';
+        password.focus();
+        return;
+      }
+      if (password.value !== confirm.value) {
+        error.textContent = 'The passwords do not match.';
+        confirm.focus();
+        return;
+      }
+      submit.disabled = true;
+      submit.textContent = 'Changing password…';
+      try {
+        const result = await api.changePassword(currentPassword.value, password.value);
+        account = result.customer;
+        nav('/requests');
+      } catch (e) {
+        error.textContent = e.message || 'Could not change your password.';
+      } finally {
+        submit.disabled = false;
+        submit.textContent = 'Change password';
+      }
+    }
+  }
+
   async function pageNew() {
     const out = view;
     setTitle(out, 'Submit a request');
-    // The server refuses requests from visitors who are not signed in when
-    // the desk asks for it, so offer the sign-in instead of a form that
-    // cannot be sent.
-    if (info.portal?.signInRequired && !isSignedIn()) {
-      const btn = h('button.btn.btn-primary.btn-lg', { type: 'button', disabled: !sdk()?.auth }, 'Sign in with Puter');
-      btn.addEventListener('click', async () => {
-        btn.disabled = true;
-        try {
-          await signIn();
-          if (isSignedIn()) render(parse());
-        } catch {
-          /* closed the sign-in window */
-        }
-        btn.disabled = false;
-      });
+    if (info.portal?.signInRequired && !api.hasCustomerSession()) {
       out.append(h('div.hc-container.hc-narrow.hc-page',
         crumbs([{ label: 'Help center', href: link() }, { label: 'Submit a request' }]),
         h('h1', 'Submit a request'),
         h('div.hc-card.hc-signin',
-          h('p.hc-lead', 'Sign in with your free Puter account to send a request. Your requests and our replies will then be with you on any device.'),
-          btn)));
+          h('p.hc-lead', "Sign in with the customer account provided by the help desk to submit requests and follow your organization's requests."),
+          h('a.btn.btn-primary.btn-lg', { href: link('/login') }, 'Customer sign in'))));
       return;
     }
     const me = readJson(ME_KEY, {});
     let user = null;
-    if (isSignedIn()) user = await currentUser().catch(() => null);
+    if (!account && isSignedIn()) user = await currentUser().catch(() => null);
+    const customer = account;
     const ids = { name: uid('n'), email: uid('e'), subject: uid('s'), desc: uid('d') };
     const errs = {};
     const errEl = (k) => (errs[k] = h('p.field-error', { id: `${ids[k] || k}-err`, role: 'alert' }));
-    const name = h(`input#${ids.name}.input`, { autocomplete: 'name', maxlength: 120, value: me.name || '' });
-    const email = h(`input#${ids.email}.input`, { type: 'email', autocomplete: 'email', maxlength: 254, required: true, value: me.email || user?.email || '', 'aria-describedby': `${ids.email}-err` });
+    const name = h(`input#${ids.name}.input`, { autocomplete: 'name', maxlength: 120, value: customer?.name || me.name || '', readonly: !!customer });
+    const email = h(`input#${ids.email}.input`, { type: 'email', autocomplete: 'email', maxlength: 254, required: true, value: customer?.email || me.email || user?.email || '', readonly: !!customer, 'aria-describedby': `${ids.email}-err` });
     const subject = h(`input#${ids.subject}.input`, { maxlength: LIMITS.subject, required: true, 'aria-describedby': `${ids.subject}-err` });
     const desc = h(`textarea#${ids.desc}.textarea`, { rows: 7, required: true, maxlength: 20000, 'aria-describedby': `${ids.desc}-hint ${ids.desc}-err` });
     const suggest = h('section.hc-suggest', { hidden: true, 'aria-live': 'polite', 'aria-label': 'Suggested articles' });
-    const custom = (info.fields || []).map((f) => customControl(f));
+    const custom = (info.fields || []).map((f) => portalFieldControl(f));
     const submitBtn = h('button.btn.btn-primary.btn-lg', { type: 'submit' }, 'Submit request');
+    const attachments = [];
+    let sending = false;
+    const imageError = h('p.field-error', { role: 'alert', 'aria-live': 'polite' });
+    const imageList = h('ul.hc-upload-list', { 'aria-label': 'Attached images' });
+    const imageInput = h('input', {
+      type: 'file', accept: [...IMAGE_TYPES].join(','), multiple: true, hidden: true,
+      onchange: () => {
+        addImages([...imageInput.files]);
+        imageInput.value = '';
+      },
+    });
+    const attachImages = h('button.btn', {
+      type: 'button',
+      onclick: () => imageInput.click(),
+    }, icon('paperclip', { size: 15 }), 'Attach images');
     const formEl = h('form.hc-form', { noValidate: true, onsubmit: (e) => { e.preventDefault(); send(); } },
       h('div.hc-form-row',
         h('div.field', h('label.field-label', { for: ids.name }, 'Your name'), name),
@@ -502,6 +654,12 @@ export function mountPortal(root, route) {
       suggest,
       h('div.field', h('label.field-label', { for: ids.desc }, 'Description', h('span.req', { 'aria-hidden': 'true' }, '*')), desc,
         h('p.field-hint', { id: `${ids.desc}-hint` }, 'Include as much detail as you can: what you tried, what you expected, and any error messages.'), errEl('desc')),
+      h('div.field',
+        h('span.field-label', 'Images'),
+        h('div.hc-upload-actions', attachImages, imageInput),
+        imageError,
+        imageList,
+        h('p.field-hint', 'PNG, JPEG, GIF, or WebP; up to 20 MB each, maximum 10 images.')),
       custom.map((c) => c.el),
       h('div.hc-form-foot', h('p.hc-muted', 'Fields marked with * are required.'), submitBtn));
     const wrap = h('div.hc-container.hc-narrow.hc-page',
@@ -530,33 +688,60 @@ export function mountPortal(root, route) {
     subject.addEventListener('input', runSuggest);
     desc.addEventListener('input', runSuggest);
 
-    function customControl(f) {
-      const id = uid(`f-${f.id}`);
-      let control;
-      let get;
-      if (f.type === 'dropdown') {
-        control = h(`select#${id}.input`, h('option', { value: '' }, 'Choose'), (f.options || []).map((o) => h('option', { value: o.value }, o.label)));
-        get = () => control.value;
-      } else if (f.type === 'checkbox') {
-        control = h(`input#${id}`, { type: 'checkbox' });
-        get = () => (control.checked ? true : '');
-        const err = h('p.field-error', { role: 'alert' });
-        return {
-          f, get, err, control,
-          el: h('div.field', h('label.checkbox', control, f.title, f.required ? h('span.req', { 'aria-hidden': 'true' }, '*') : null), f.desc ? h('p.field-hint', f.desc) : null, err),
-        };
-      } else if (f.type === 'textarea') {
-        control = h(`textarea#${id}.textarea`, { rows: 3 });
-        get = () => control.value.trim();
-      } else {
-        control = h(`input#${id}.input`, { type: f.type === 'number' ? 'number' : f.type === 'date' ? 'date' : 'text' });
-        get = () => control.value.trim();
+    function paintImages() {
+      clear(imageList);
+      for (const attachment of attachments) {
+        imageList.append(h('li.hc-upload-item',
+          icon(attachment.uploading ? 'loader-circle' : 'image', { size: 15, cls: attachment.uploading ? 'spin' : '' }),
+          h('span.hc-upload-name.ellipsis', attachment.name),
+          h('span.hc-muted', attachment.uploading ? 'Uploading…' : fileSize(attachment.size)),
+          h('button.icon-btn.sm', {
+            type: 'button',
+            'aria-label': `Remove ${attachment.name}`,
+            disabled: attachment.uploading || sending,
+            onclick: () => {
+              const index = attachments.indexOf(attachment);
+              if (index >= 0) attachments.splice(index, 1);
+              paintImages();
+            },
+          }, icon('x', { size: 13 }))));
       }
-      const err = h('p.field-error', { role: 'alert' });
-      return {
-        f, get, err, control,
-        el: h('div.field', h('label.field-label', { for: id }, f.title, f.required ? h('span.req', { 'aria-hidden': 'true' }, '*') : null), control, f.desc ? h('p.field-hint', f.desc) : null, err),
-      };
+      attachImages.disabled = sending || attachments.length >= LIMITS.attachmentsPerComment;
+      imageInput.disabled = sending;
+      submitBtn.disabled = sending || attachments.some((a) => a.uploading);
+    }
+
+    async function uploadImage(attachment, file) {
+      try {
+        Object.assign(attachment, await api.upload(file), { uploading: false });
+      } catch (e) {
+        const index = attachments.indexOf(attachment);
+        if (index >= 0) attachments.splice(index, 1);
+        imageError.textContent = e.message || 'Could not upload this image.';
+      }
+      paintImages();
+    }
+
+    function addImages(files) {
+      imageError.textContent = '';
+      for (const file of files) {
+        if (attachments.length >= LIMITS.attachmentsPerComment) {
+          imageError.textContent = `Attach up to ${LIMITS.attachmentsPerComment} images.`;
+          break;
+        }
+        if (!IMAGE_TYPES.has(file.type)) {
+          imageError.textContent = 'Use a PNG, JPEG, GIF, or WebP image.';
+          continue;
+        }
+        if (!file.size || file.size > LIMITS.attachment) {
+          imageError.textContent = 'Images must be 20 MB or smaller.';
+          continue;
+        }
+        const attachment = { name: file.name, size: file.size, type: file.type, uploading: true };
+        attachments.push(attachment);
+        paintImages();
+        uploadImage(attachment, file);
+      }
     }
 
     function setErr(key, input, msg) {
@@ -567,7 +752,7 @@ export function mountPortal(root, route) {
 
     async function send() {
       const em = email.value.trim().toLowerCase();
-      setErr('email', email, isEmail(em) ? '' : 'Enter a valid email address so we can reply');
+      setErr('email', email, customer || isEmail(em) ? '' : 'Enter a valid email address so we can reply');
       setErr('subject', subject, subject.value.trim() ? '' : 'Add a short subject');
       setErr('desc', desc, desc.value.trim() ? '' : 'Describe your request');
       let firstBad = [email, subject, desc].find((x) => x.getAttribute('aria-invalid') === 'true');
@@ -587,26 +772,42 @@ export function mountPortal(root, route) {
         firstBad.focus();
         return;
       }
+      if (attachments.some((a) => a.uploading)) {
+        imageError.textContent = 'Wait for image uploads to finish.';
+        return;
+      }
+      imageError.textContent = '';
+      sending = true;
+      paintImages();
       submitBtn.disabled = true;
       submitBtn.textContent = 'Sending';
       try {
-        const res = await api.submit({ name: name.value.trim(), email: em, subject: subject.value.trim(), description: desc.value, fields });
-        writeJson(ME_KEY, { name: name.value.trim(), email: em });
+        const res = await api.submit({
+          name: name.value.trim(),
+          email: em,
+          subject: subject.value.trim(),
+          description: desc.value,
+          fields,
+          attachments: attachments.map(({ id, uploadToken }) => ({ id, uploadToken })),
+        });
+        if (!customer) writeJson(ME_KEY, { name: name.value.trim(), email: em });
         if (res.id && res.key) saveRequest(server, desk, { id: res.id, key: res.key, subject: subject.value.trim() });
         clear(wrap);
         wrap.append(h('div.hc-card.hc-success', { role: 'status' },
           h('div.hc-success-icon', icon('circle-check', { size: 28 })),
           h('h1', 'Your request was received'),
-          res.id ? h('p', `Request #${res.id}. We will reply to ${em}. You can also follow it here at any time.`) : h('p', 'Thank you. Our team will get back to you by email.'),
+          res.id ? h('p', `Request #${res.id}. We will reply to ${customer?.email || em}. You can track it in My requests.`) : h('p', 'Thank you. Our team will get back to you by email.'),
           h('div.row.hc-success-actions',
-            res.id ? h('a.btn.btn-primary', { href: link(`/requests/${res.id}?key=${res.key}`) }, 'View your request') : null,
+            res.id ? h('a.btn.btn-primary', { href: link(`/requests/${res.id}${res.key ? `?key=${res.key}` : ''}`) }, 'View your request') : null,
             h('a.btn', { href: link() }, 'Back to the help center'))));
         focusHeading();
       } catch (e) {
         if (e.status === 400 && /email/i.test(e.message)) setErr('email', email, e.message);
         toastError(e);
-        submitBtn.disabled = false;
         submitBtn.textContent = 'Submit request';
+      } finally {
+        sending = false;
+        paintImages();
       }
     }
   }
@@ -614,29 +815,53 @@ export function mountPortal(root, route) {
   async function pageRequests() {
     const out = view;
     setTitle(out, 'My requests');
+    if (info.portal?.signInRequired && !api.hasCustomerSession()) {
+      out.append(h('div.hc-container.hc-narrow.hc-page',
+        crumbs([{ label: 'Help center', href: link() }, { label: 'My requests' }]),
+        h('h1', 'My requests'),
+        h('div.hc-card.hc-signin',
+          h('p.hc-lead', 'Sign in with the customer account provided by the help desk to see requests for your organization.'),
+          h('a.btn.btn-primary', { href: link('/login') }, 'Customer sign in'))));
+      return;
+    }
     const listEl = h('div.hc-req-list', loading());
     out.append(h('div.hc-container.hc-narrow.hc-page',
       crumbs([{ label: 'Help center', href: link() }, { label: 'My requests' }]),
       h('div.hc-page-head', h('h1', 'My requests'), h('a.btn.btn-primary', { href: link('/new') }, icon('plus', { size: 15 }), 'New request')),
       listEl));
-    const local = savedRequests(server, desk);
+    const local = api.hasCustomerSession() ? [] : savedRequests(server, desk);
     const rows = new Map();
     for (const r of local) rows.set(r.id, { id: r.id, key: r.key, subject: r.subject, createdAt: r.at, status: null, updatedAt: null, local: true });
     let signedInNote = null;
-    if (isSignedIn()) {
+    let customerFailure = null;
+    if (api.hasCustomerSession() || isSignedIn()) {
       try {
         const res = await api.mine();
         for (const r of res.requests || []) rows.set(r.id, { ...rows.get(r.id), ...r });
-      } catch {
-        /* show what this device knows */
+      } catch (e) {
+        if (api.hasCustomerSession() && e.status === 401) {
+          api.clearCustomerToken();
+          account = null;
+          customerFailure = true;
+        } else {
+          clear(listEl);
+          listEl.append(errorView(e));
+          return;
+        }
       }
     } else {
       signedInNote = h('p.hc-note', icon('info', { size: 14 }), 'Requests you sent from this device are listed here. Open the link in your emails to see a request from another device.');
     }
     clear(listEl);
+    if (customerFailure) {
+      listEl.append(h('div.hc-card.hc-signin',
+        h('p.hc-lead', 'Your sign-in has expired. Sign in again to see requests for your organization.'),
+        h('a.btn.btn-primary', { href: link('/login') }, 'Customer sign in')));
+      return;
+    }
     const list = [...rows.values()].sort((a, b) => (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0));
     if (!list.length) {
-      listEl.append(h('div.hc-empty', icon('inbox', { size: 22 }), h('h2', 'No requests yet'), h('p', 'When you send a request from this device it will show up here.'), h('a.btn.btn-primary', { href: link('/new') }, 'Submit a request')));
+      listEl.append(h('div.hc-empty', icon('inbox', { size: 22 }), h('h2', 'No requests yet'), h('p', api.hasCustomerSession() ? 'Requests from you and your organization will show up here.' : 'When you send a request from this device it will show up here.'), h('a.btn.btn-primary', { href: link('/new') }, 'Submit a request')));
       return;
     }
     const ul = h('ul.hc-requests');
@@ -663,7 +888,8 @@ export function mountPortal(root, route) {
   }
 
   function statusPill(s) {
-    return h(`span.hc-pill.st-${s}`, statusLabel(s));
+    const status = PUBLIC_STATUS[s] || PUBLIC_STATUS.open;
+    return h(`span.hc-pill.st-${status.className}`, status.label);
   }
 
   async function pageRequest(id, keyParam) {
@@ -681,23 +907,43 @@ export function mountPortal(root, route) {
     const wrap = h('div.hc-container.hc-narrow.hc-page');
     out.append(wrap);
     let poll = null;
+    let sendingReply = false;
     // What the customer is typing survives a redraw (a new reply arriving,
     // marking it solved, changing the rating).
-    const typed = { reply: '', rating: '' };
+    const typed = { reply: '', rating: '', replyAttachments: [], edit: null };
+    let editing = false;
 
     function paint() {
       const t = data.ticket;
       setTitle(out, t.subject);
       clear(wrap);
       const status = PUBLIC_STATUS[t.status] || PUBLIC_STATUS.open;
+      const canEdit = ['new', 'open'].includes(t.status);
+      const editButton = canEdit && !editing ? h('button.btn', {
+        type: 'button',
+        onclick: () => {
+          typed.edit = {
+            subject: t.subject,
+            description: t.portalDescription || originalDescription(),
+            fields: { ...(t.fields || {}) },
+          };
+          editing = true;
+          paint();
+          wrap.querySelector('.hc-edit-form input')?.focus();
+        },
+      }, icon('pencil', { size: 14 }), 'Edit request') : null;
       wrap.append(
         crumbs([{ label: 'Help center', href: link() }, { label: 'My requests', href: link('/requests') }, { label: `#${t.id}` }]),
         h('header.hc-req-head',
           h('div.grow', h('h1', t.subject), h('p.hc-req-info', `Request #${t.id}`, h('span', '·'), h('span', { title: fullDate(t.createdAt) }, `Opened ${shortDate(t.createdAt)}`), h('span', '·'), h('span', `Updated ${relTime(t.updatedAt)}`))),
-          h('div.hc-req-status', statusPill(t.status), h('span.hc-muted', status.hint))),
+          h('div.hc-req-status', statusPill(t.status), h('span.hc-muted', status.hint), editButton)),
       );
       if (t.followUp) {
         wrap.append(h('p.hc-banner', icon('info', { size: 15 }), 'This request was closed and continued in ', h('a', { href: link(`/requests/${t.followUp}${keyFor(server, desk, t.followUp) ? `?key=${keyFor(server, desk, t.followUp)}` : ''}`) }, `request #${t.followUp}`), '.'));
+      }
+      if (editing) wrap.append(editRequestBox(t));
+      else if (['pending', 'hold'].includes(t.status)) {
+        wrap.append(h('p.hc-banner', icon('info', { size: 15 }), 'This request is InProgress. Reply and ask the help desk team if you need to change its details.'));
       }
       const thread = h('ol.hc-thread', { 'aria-label': 'Conversation' });
       const requesterName = data.requester?.name || 'You';
@@ -716,6 +962,106 @@ export function mountPortal(root, route) {
       wrap.append(thread);
       if (t.csatEnabled && (t.status === 'solved' || t.status === 'closed')) wrap.append(ratingBox(t));
       wrap.append(replyBox(t));
+    }
+
+    function originalDescription() {
+      const first = data.events.find((event) => event.by?.type === 'customer');
+      const body = document.createElement('div');
+      body.innerHTML = sanitizeHtml(first?.html || '');
+      return body.textContent.trim();
+    }
+
+    function editRequestBox(t) {
+      const edit = typed.edit;
+      const subjectId = uid('edit-subject');
+      const descriptionId = uid('edit-description');
+      const subject = h(`input#${subjectId}.input`, { maxlength: LIMITS.subject, value: edit.subject, required: true });
+      const description = h(`textarea#${descriptionId}.textarea`, { rows: 5, maxlength: 20000, required: true }, edit.description);
+      const error = h('p.field-error', { role: 'alert', 'aria-live': 'polite' });
+      const fields = (info.fields || []).map((field) => portalFieldControl(field, edit.fields[field.id] ?? ''));
+      const save = h('button.btn.btn-primary', { type: 'submit' }, 'Save changes');
+      const cancel = h('button.btn', {
+        type: 'button',
+        onclick: () => {
+          editing = false;
+          typed.edit = null;
+          paint();
+          wrap.querySelector('.hc-req-status .btn')?.focus();
+        },
+      }, 'Cancel');
+      const form = h('form.hc-card.hc-edit-form', {
+        onsubmit: (event) => {
+          event.preventDefault();
+          submitEdit();
+        },
+      },
+      h('h2', 'Edit request'),
+      h('div.field', h('label.field-label', { for: subjectId }, 'Subject'), subject),
+      h('div.field', h('label.field-label', { for: descriptionId }, 'Description'), description),
+      fields.map((field) => field.el),
+      error,
+      h('div.row', cancel, save));
+      async function submitEdit() {
+        error.textContent = '';
+        const nextSubject = subject.value.trim();
+        const nextDescription = description.value.trim();
+        if (!nextSubject) {
+          error.textContent = 'Add a subject.';
+          subject.focus();
+          return;
+        }
+        if (!nextDescription) {
+          error.textContent = 'Describe your request.';
+          description.focus();
+          return;
+        }
+        const values = {};
+        let invalid = null;
+        for (const field of fields) {
+          const value = field.get();
+          const empty = value === '' || value === undefined;
+          field.err.textContent = field.f.required && empty ? `${field.f.title} is required` : '';
+          if (field.f.required && empty) {
+            field.control.setAttribute('aria-invalid', 'true');
+            invalid ||= field.control;
+          } else {
+            field.control.removeAttribute('aria-invalid');
+          }
+          values[field.f.id] = value;
+        }
+        if (invalid) {
+          invalid.focus();
+          return;
+        }
+        save.disabled = true;
+        try {
+          const result = await api.editRequest(id, key, {
+            subject: nextSubject,
+            description: nextDescription,
+            fields: values,
+          });
+          data.ticket = result.ticket;
+          data.events.push(...(result.events || []));
+          editing = false;
+          typed.edit = null;
+          paint();
+          toast('Request updated.', { kind: 'success' });
+        } catch (e) {
+          toastError(e);
+          save.disabled = false;
+          if (e.status === 409) {
+            try {
+              data = await api.request(id, key);
+              editing = false;
+              typed.edit = null;
+              paint();
+            } catch (refreshError) {
+              toastError(refreshError);
+            }
+          }
+        }
+      }
+      return form;
     }
 
     async function openFile(att) {
@@ -783,35 +1129,106 @@ export function mountPortal(root, route) {
       const box = h('section.hc-card.hc-reply', { 'aria-labelledby': 'hc-reply-title' });
       const textId = uid('reply');
       const text = h(`textarea#${textId}.textarea`, { rows: 4, maxlength: 20000, placeholder: t.status === 'closed' ? 'Write a follow-up' : 'Write a reply' });
-      const sendBtn = h('button.btn.btn-primary', { type: 'button', disabled: true }, t.status === 'closed' ? 'Send follow-up' : 'Send reply');
+      const imageInput = h('input.sr-only', { type: 'file', accept: [...IMAGE_TYPES].join(','), multiple: true, 'aria-label': 'Attach images' });
+      const attachBtn = h('button.btn', { type: 'button', onclick: () => imageInput.click() }, icon('image', { size: 15 }), 'Attach images');
+      const imageList = h('ul.hc-upload-list', { 'aria-label': 'Attached images' });
+      const imageError = h('p.field-error', { role: 'alert', 'aria-live': 'polite' });
+      let sending = false;
+      const sendBtn = h('button.btn.btn-primary', { type: 'button' }, t.status === 'closed' ? 'Send follow-up' : 'Send reply');
       text.value = typed.reply;
-      sendBtn.disabled = !text.value.trim();
+      function paintImages() {
+        clear(imageList);
+        for (const attachment of typed.replyAttachments) {
+          imageList.append(h('li.hc-upload-item',
+            icon(attachment.uploading ? 'loader-circle' : 'image', { size: 15, cls: attachment.uploading ? 'spin' : '' }),
+            h('span.hc-upload-name.ellipsis', attachment.name),
+            h('span.hc-muted', attachment.uploading ? 'Uploading…' : fileSize(attachment.size)),
+            h('button.icon-btn.sm', {
+              type: 'button',
+              'aria-label': `Remove ${attachment.name}`,
+              disabled: attachment.uploading || sending,
+              onclick: () => {
+                const index = typed.replyAttachments.indexOf(attachment);
+                if (index >= 0) typed.replyAttachments.splice(index, 1);
+                paintImages();
+              },
+            }, icon('x', { size: 13 }))));
+        }
+        attachBtn.disabled = sending || typed.replyAttachments.length >= LIMITS.attachmentsPerComment;
+        imageInput.disabled = sending;
+        sendBtn.disabled = sending || (!text.value.trim() && !typed.replyAttachments.length)
+          || typed.replyAttachments.some((attachment) => attachment.uploading);
+      }
+      async function uploadImage(attachment, file) {
+        try {
+          Object.assign(attachment, await api.upload(file), { uploading: false });
+        } catch (e) {
+          const index = typed.replyAttachments.indexOf(attachment);
+          if (index >= 0) typed.replyAttachments.splice(index, 1);
+          imageError.textContent = e.message || 'Could not upload this image.';
+        }
+        paintImages();
+      }
+      function addImages(files) {
+        imageError.textContent = '';
+        for (const file of files) {
+          if (typed.replyAttachments.length >= LIMITS.attachmentsPerComment) {
+            imageError.textContent = `Attach up to ${LIMITS.attachmentsPerComment} images.`;
+            break;
+          }
+          if (!IMAGE_TYPES.has(file.type)) {
+            imageError.textContent = 'Use a PNG, JPEG, GIF, or WebP image.';
+            continue;
+          }
+          if (!file.size || file.size > LIMITS.attachment) {
+            imageError.textContent = 'Images must be 20 MB or smaller.';
+            continue;
+          }
+          const attachment = { name: file.name, size: file.size, type: file.type, uploading: true };
+          typed.replyAttachments.push(attachment);
+          paintImages();
+          uploadImage(attachment, file);
+        }
+      }
+      imageInput.addEventListener('change', () => {
+        addImages(imageInput.files || []);
+        imageInput.value = '';
+      });
       text.addEventListener('input', () => {
         typed.reply = text.value;
-        sendBtn.disabled = !text.value.trim();
+        paintImages();
       });
       text.addEventListener('keydown', (e) => {
-        if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && text.value.trim()) {
+        if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !sendBtn.disabled) {
           e.preventDefault();
           sendBtn.click();
         }
       });
       sendBtn.addEventListener('click', async () => {
         const body = text.value.trim();
-        if (!body) return;
-        sendBtn.disabled = true;
+        if (!body && !typed.replyAttachments.length) return;
+        if (typed.replyAttachments.some((attachment) => attachment.uploading)) return;
+        sendingReply = true;
+        sending = true;
+        paintImages();
         let res;
         try {
-          res = await api.reply(id, key, body);
+          res = await api.reply(id, key, body, typed.replyAttachments.map(({ id: attachmentId, uploadToken }) => ({ id: attachmentId, uploadToken })));
         } catch (e) {
           toastError(e);
-          sendBtn.disabled = false;
+          sendingReply = false;
+          sending = false;
+          paintImages();
           return;
         }
         // Sent: clear the box at once, so a failed refresh below cannot
         // invite sending the same reply again.
         text.value = '';
         typed.reply = '';
+        typed.replyAttachments = [];
+        sendingReply = false;
+        sending = false;
+        paintImages();
         if (res.followUp) {
           saveRequest(server, desk, { id: res.followUp.id, key: res.followUp.key, subject: t.subject });
           toast(`Your follow-up was sent as request #${res.followUp.id}.`, { kind: 'success' });
@@ -848,8 +1265,12 @@ export function mountPortal(root, route) {
       }, icon('circle-check', { size: 15 }), 'Mark as solved') : null;
       const note = t.status === 'closed'
         ? h('p.hc-note', icon('info', { size: 14 }), 'This request is closed. Your message will open a new follow-up request.')
-        : t.status === 'solved' ? h('p.hc-note', icon('info', { size: 14 }), 'This request is solved. Replying will reopen it.') : null;
-      box.append(h('h2#hc-reply-title', t.status === 'closed' ? 'Need more help?' : 'Add a reply'), note || '', h('label.sr-only', { for: textId }, 'Your reply'), text,
+        : t.status === 'solved' ? h('p.hc-note', icon('info', { size: 14 }), 'This request is Done. Replying will not reopen it; ask the help desk team if you need more changes.') : null;
+      paintImages();
+      box.append(h('h2#hc-reply-title', t.status === 'closed' ? 'Need more help?' : 'Add a reply'), note || '',
+        h('label.sr-only', { for: textId }, 'Your reply'), text,
+        h('div.hc-upload-actions', attachBtn, imageInput),
+        imageError, imageList,
         h('div.hc-reply-foot', solveBtn, h('span.spacer'), h('span.hc-muted.hc-kbd-hint', 'Ctrl+Enter to send'), sendBtn));
       return box;
     }
@@ -857,6 +1278,7 @@ export function mountPortal(root, route) {
     paint();
     poll = setInterval(async () => {
       if (document.visibilityState !== 'visible') return;
+      if (editing || sendingReply) return;
       const active = document.activeElement;
       if (active && active.tagName === 'TEXTAREA' && active.value) return;
       try {
@@ -883,7 +1305,19 @@ export function mountPortal(root, route) {
       cleanup = null;
     }
     const [page, arg] = r.path.slice(3);
-    const current = page === 'new' ? 'new' : page === 'requests' ? 'requests' : null;
+    if (page === 'change-password' && !api.hasCustomerSession()) {
+      nav('/login', { replace: true });
+      return;
+    }
+    if (account?.mustChangePassword && page !== 'change-password') {
+      nav('/change-password', { replace: true });
+      return;
+    }
+    if (account && !account.mustChangePassword && page === 'change-password') {
+      nav('/requests', { replace: true });
+      return;
+    }
+    const current = page === 'new' ? 'new' : page === 'requests' ? 'requests' : page === 'login' ? 'login' : null;
     paintChrome(current);
     clear(main);
     main.dataset.page = page || 'home';
@@ -909,6 +1343,8 @@ export function mountPortal(root, route) {
       else if (page === 'sections' && arg) result = await pageSection(arg);
       else if (page === 'articles' && Number(arg) > 0) result = await pageArticle(Number(arg));
       else if (page === 'new') result = await pageNew();
+      else if (page === 'login') result = await pageLogin();
+      else if (page === 'change-password') result = await pageChangePassword();
       else if (page === 'requests' && Number(arg) > 0) result = await pageRequest(Number(arg), r.query.key || null);
       else if (page === 'requests') result = await pageRequests();
       else view.append(errorView({ status: 404 }));
@@ -941,15 +1377,32 @@ export function mountPortal(root, route) {
       setTitle(null, 'Help center');
       return;
     }
+    if (api.hasCustomerSession()) {
+      try {
+        account = (await api.account()).customer;
+      } catch (e) {
+        if (e.status === 401) api.clearCustomerToken();
+      }
+    }
     applyBrand();
-    onRoute(render);
+    unroute = onRoute(render);
     render(parse());
   }
 
   // When the SDK arrives after the first paint (slow networks), signed-in
   // state can change what "My requests" shows; the next visit picks it up.
   boot();
-  return { api, navigate: nav, sdk };
+  return {
+    api,
+    navigate: nav,
+    sdk,
+    destroy() {
+      cleanup?.();
+      cleanup = null;
+      unroute?.();
+      unroute = null;
+    },
+  };
 }
 
 export { PortalError, go, onColor as readableOn };

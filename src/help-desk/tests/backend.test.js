@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { describe, it, expect } from 'vitest';
 import { makeBackend, makeDesk, OWNER, AGENT, STRANGER } from './helpers.js';
+import { deskKeys } from '../src/shared/keys.js';
 
 describe('desks and membership', () => {
   it('creates a desk with defaults and makes the creator its owner', async () => {
@@ -247,6 +248,87 @@ describe('customers and organizations', () => {
 });
 
 describe('help center', () => {
+  it('issues temporary passwords, requires a change, and revokes the old session', async () => {
+    const t = makeBackend();
+    const desk = await makeDesk(t, { portal: true });
+    const P = `/p/${desk}`;
+    const D = `/api/d/${desk}`;
+    await t.ok(OWNER, 'PUT', `${D}/meta`, { portal: { enabled: true, title: 'Acme Help', signInRequired: true } });
+    const { user } = await t.ok(AGENT, 'POST', `${D}/users`, { name: 'Pat One', email: 'pat@home.net' });
+    expect((await t.call(AGENT, 'POST', `${D}/users/${user.id}/temporary-password`, {})).status).toBe(403);
+    const { temporaryPassword } = await t.ok(OWNER, 'POST', `${D}/users/${user.id}/temporary-password`, {});
+    expect(temporaryPassword).toHaveLength(24);
+    const auth = await t.kv.get(deskKeys(desk).customerAuth(user.id));
+    expect(auth.mustChangePassword).toBe(true);
+    expect(auth.passwordHash).not.toBe(temporaryPassword);
+    expect((await t.call(null, 'POST', `${P}/auth/login`, { email: user.email, password: 'wrong-password' })).status).toBe(401);
+    const login = await t.ok(null, 'POST', `${P}/auth/login`, { email: user.email, password: temporaryPassword });
+    expect(login.customer).toMatchObject({ id: user.id, email: user.email, mustChangePassword: true });
+    const headers = { authorization: `Bearer ${login.token}` };
+    expect((await t.call(null, 'GET', `${P}/mine`, null, { headers })).status).toBe(403);
+    expect((await t.call(null, 'POST', `${P}/requests`, { subject: 'Blocked', description: 'Must change first' }, { headers })).status).toBe(403);
+    expect((await t.call(null, 'POST', `${P}/auth/change-password`, {
+      currentPassword: 'wrong-password', password: 'a-new-secure-password',
+    }, { headers })).status).toBe(400);
+    expect((await t.call(null, 'POST', `${P}/auth/change-password`, {
+      currentPassword: temporaryPassword, password: temporaryPassword,
+    }, { headers })).status).toBe(400);
+    const changed = await t.ok(null, 'POST', `${P}/auth/change-password`, {
+      currentPassword: temporaryPassword, password: 'a-new-secure-password',
+    }, { headers });
+    expect(changed.customer.mustChangePassword).toBe(false);
+    expect(changed.token).not.toBe(login.token);
+    expect((await t.call(null, 'GET', `${P}/mine`, null, { headers })).status).toBe(401);
+    const account = await t.ok(null, 'GET', `${P}/auth/account`, null, { headers: { authorization: `Bearer ${changed.token}` } });
+    expect(account.customer.mustChangePassword).toBe(false);
+  });
+
+  it('shares requests with customers in the same organization only', async () => {
+    const t = makeBackend();
+    const desk = await makeDesk(t, { portal: true });
+    const P = `/p/${desk}`;
+    const D = `/api/d/${desk}`;
+    await t.ok(OWNER, 'PUT', `${D}/meta`, { portal: { enabled: true, signInRequired: true } });
+    const { org } = await t.ok(OWNER, 'POST', `${D}/orgs`, { name: 'Client Inc', domains: 'client.test' });
+    const first = await t.ok(AGENT, 'POST', `${D}/users`, { name: 'Pat One', email: 'one@client.test' });
+    const second = await t.ok(AGENT, 'POST', `${D}/users`, { name: 'Pat Two', email: 'two@client.test' });
+    const outsider = await t.ok(AGENT, 'POST', `${D}/users`, { name: 'Other', email: 'other@elsewhere.test' });
+    expect(first.user.org).toBe(org.id);
+    expect(second.user.org).toBe(org.id);
+
+    async function signIn(user) {
+      const { temporaryPassword } = await t.ok(OWNER, 'POST', `${D}/users/${user.id}/temporary-password`, {});
+      const login = await t.ok(null, 'POST', `${P}/auth/login`, { email: user.email, password: temporaryPassword });
+      return t.ok(null, 'POST', `${P}/auth/change-password`, {
+        currentPassword: temporaryPassword, password: `new-password-${user.id}-secure`,
+      }, { headers: { authorization: `Bearer ${login.token}` } });
+    }
+
+    const firstSession = await signIn(first.user);
+    const sent = await t.ok(null, 'POST', `${P}/requests`, {
+      name: 'Ignored name', email: 'ignored@elsewhere.test', subject: 'Organization request', description: 'Please help',
+    }, { headers: { authorization: `Bearer ${firstSession.token}` } });
+    const { ticket } = await t.ok(AGENT, 'GET', `${D}/tickets/${sent.id}`);
+    expect(ticket.requester).toBe(first.user.id);
+    expect(ticket.org).toBe(org.id);
+
+    const K = deskKeys(desk);
+    await t.kv.del(K.orgTicket(org.id, ticket.id));
+    const secondSession = await signIn(second.user);
+    const mine = await t.ok(null, 'GET', `${P}/mine`, null, { headers: { authorization: `Bearer ${secondSession.token}` } });
+    expect(mine.requests.map((request) => request.id)).toEqual([ticket.id]);
+    const shared = await t.ok(null, 'GET', `${P}/requests/${ticket.id}`, null, { headers: { authorization: `Bearer ${secondSession.token}` } });
+    expect(shared.ticket.subject).toBe('Organization request');
+    await t.ok(null, 'POST', `${P}/requests/${ticket.id}/comments`, { body: 'Reply from a teammate' }, { headers: { authorization: `Bearer ${secondSession.token}` } });
+    const afterReply = await t.ok(null, 'GET', `${P}/requests/${ticket.id}`, null, { headers: { authorization: `Bearer ${secondSession.token}` } });
+    expect(afterReply.events.at(-1).by.name).toBe('Pat Two');
+
+    const outsiderSession = await signIn(outsider.user);
+    expect((await t.call(null, 'GET', `${P}/requests/${ticket.id}`, null, { headers: { authorization: `Bearer ${outsiderSession.token}` } })).status).toBe(403);
+    const own = await t.ok(null, 'GET', `${P}/mine`, null, { headers: { authorization: `Bearer ${firstSession.token}` } });
+    expect(own.requests.map((request) => request.id)).toEqual([ticket.id]);
+  });
+
   it('is closed until the owner turns it on', async () => {
     const t = makeBackend();
     const desk = await makeDesk(t);
@@ -267,8 +349,73 @@ describe('help center', () => {
     await t.ok(null, 'POST', `/p/${desk}/requests/1/comments`, { key: sent.key, body: 'Thanks, still broken' });
     const repliedAt = t.now;
     const { ticket } = await t.ok(AGENT, 'GET', `/api/d/${desk}/tickets/1`);
-    expect(ticket.status).toBe('open');
+    expect(ticket.status).toBe('pending');
     expect(ticket.lastCustomerAt).toBe(repliedAt);
+  });
+
+  it('allows only open requests to be edited and keeps non-portal fields intact', async () => {
+    const t = makeBackend();
+    const desk = await makeDesk(t, { portal: true });
+    const P = `/p/${desk}`;
+    const D = `/api/d/${desk}`;
+    await t.ok(OWNER, 'PUT', `${D}/cfg/fields`, { value: [
+      { id: 'order', title: 'Order number', type: 'text', active: true, portal: true, required: true },
+      { id: 'internal', title: 'Internal field', type: 'text', active: true, portal: false, required: false },
+    ] });
+    const sent = await t.ok(null, 'POST', `${P}/requests`, {
+      name: 'Pat', email: 'pat@home.net', subject: 'Order help', description: 'Original details', fields: { order: 'A-1' },
+    });
+    await t.ok(AGENT, 'POST', `${D}/tickets/${sent.id}`, { patch: { fields: { internal: 'keep this' } } });
+
+    const edited = await t.ok(null, 'POST', `${P}/requests/${sent.id}/edit`, {
+      key: sent.key, subject: 'Updated order help', description: 'Updated details', fields: { order: 'B-2' },
+    });
+    expect(edited.ticket).toMatchObject({
+      subject: 'Updated order help', status: 'open', portalDescription: 'Updated details', fields: { order: 'B-2' },
+    });
+    expect(edited.events[0].html).toBe('<p>Updated details</p>');
+    const stored = await t.ok(AGENT, 'GET', `${D}/tickets/${sent.id}`);
+    expect(stored.ticket.fields).toEqual({ order: 'B-2', internal: 'keep this' });
+    expect((await t.call(null, 'POST', `${P}/requests/${sent.id}/edit`, {
+      key: sent.key, subject: 'Invalid field', description: 'No', fields: { internal: 'nope' },
+    })).status).toBe(400);
+
+    await t.ok(AGENT, 'POST', `${D}/tickets/${sent.id}`, { patch: { status: 'pending' } });
+    expect((await t.call(null, 'POST', `${P}/requests/${sent.id}/edit`, {
+      key: sent.key, subject: 'Locked', description: 'Locked', fields: { order: 'C-3' },
+    })).status).toBe(409);
+    await t.ok(AGENT, 'POST', `${D}/tickets/${sent.id}`, { patch: { status: 'solved' } });
+    expect((await t.call(null, 'POST', `${P}/requests/${sent.id}/edit`, {
+      key: sent.key, subject: 'Locked', description: 'Locked', fields: { order: 'C-3' },
+    })).status).toBe(409);
+  });
+
+  it('accepts image-only replies and preserves InProgress and Done statuses', async () => {
+    const t = makeBackend();
+    const desk = await makeDesk(t, { portal: true });
+    const P = `/p/${desk}`;
+    const D = `/api/d/${desk}`;
+    const sent = await t.ok(null, 'POST', `${P}/requests`, { email: 'pat@home.net', subject: 'Broken', description: 'It broke' });
+    const bytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const upload = await t.ok(null, 'POST', `${P}/files`, null, {
+      raw: new Blob([bytes], { type: 'image/png' }),
+      headers: { 'content-type': 'image/png', 'x-file-name': 'reply.png', 'x-real-ip': '4.4.4.5' },
+    });
+    const attachments = [{ id: upload.id, uploadToken: upload.uploadToken }];
+
+    await t.ok(AGENT, 'POST', `${D}/tickets/${sent.id}`, { patch: { status: 'pending' } });
+    await t.ok(null, 'POST', `${P}/requests/${sent.id}/comments`, { key: sent.key, body: '', attachments });
+    let stored = await t.ok(AGENT, 'GET', `${D}/tickets/${sent.id}`);
+    expect(stored.ticket.status).toBe('pending');
+    let view = await t.ok(null, 'GET', `${P}/requests/${sent.id}?key=${sent.key}`);
+    expect(view.events.at(-1).attachments[0].name).toBe('reply.png');
+
+    await t.ok(AGENT, 'POST', `${D}/tickets/${sent.id}`, { patch: { status: 'solved' } });
+    await t.ok(null, 'POST', `${P}/requests/${sent.id}/comments`, { key: sent.key, body: 'Still need help', attachments });
+    stored = await t.ok(AGENT, 'GET', `${D}/tickets/${sent.id}`);
+    expect(stored.ticket.status).toBe('solved');
+    view = await t.ok(null, 'GET', `${P}/requests/${sent.id}?key=${sent.key}`);
+    expect(view.events.at(-1).attachments[0].name).toBe('reply.png');
   });
 
   it('rate limits anonymous requests per address', async () => {
@@ -416,5 +563,45 @@ describe('attachments', () => {
     const res = await t.call(AGENT, 'GET', `/api/d/${desk}/files/${up.id}`);
     expect(await res.response.text()).toBe('hello');
     expect((await t.call(STRANGER, 'GET', `/api/d/${desk}/files/${up.id}`)).status).toBe(403);
+  });
+
+  it('lets a portal visitor attach an uploaded image to a request', async () => {
+    const t = makeBackend();
+    const desk = await makeDesk(t, { portal: true });
+    const imageBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const image = new Blob([imageBytes], { type: 'image/png' });
+    const upload = await t.ok(null, 'POST', `/p/${desk}/files`, null, {
+      raw: image,
+      headers: { 'content-type': 'image/png', 'x-file-name': 'screen.png', 'x-real-ip': '4.4.4.4' },
+    });
+    expect(upload.type).toBe('image/png');
+
+    const invalid = await t.call(null, 'POST', `/p/${desk}/requests`, {
+      name: 'Pat', email: 'pat@home.net', subject: 'Broken', description: 'See image',
+      attachments: [{ id: upload.id, uploadToken: 'x'.repeat(24) }],
+    }, { headers: { 'x-real-ip': '4.4.4.4' } });
+    expect(invalid.status).toBe(400);
+
+    const sent = await t.ok(null, 'POST', `/p/${desk}/requests`, {
+      name: 'Pat', email: 'pat@home.net', subject: 'Broken', description: 'See image',
+      attachments: [{ id: upload.id, uploadToken: upload.uploadToken }],
+    }, { headers: { 'x-real-ip': '4.4.4.4' } });
+    const request = await t.ok(null, 'GET', `/p/${desk}/requests/${sent.id}?key=${sent.key}`);
+    expect(request.events[0].attachments).toEqual([
+      { id: upload.id, name: 'screen.png', size: image.size, type: 'image/png' },
+    ]);
+    const file = await t.call(null, 'GET', `/p/${desk}/files/${upload.id}?ticket=${sent.id}&key=${sent.key}`);
+    expect([...new Uint8Array(await file.response.arrayBuffer())]).toEqual([...imageBytes]);
+  });
+
+  it('rejects portal uploads that are not real supported images', async () => {
+    const t = makeBackend();
+    const desk = await makeDesk(t, { portal: true });
+    const res = await t.call(null, 'POST', `/p/${desk}/files`, null, {
+      raw: new Blob(['not an image'], { type: 'image/png' }),
+      headers: { 'content-type': 'image/png', 'x-real-ip': '5.5.5.5' },
+    });
+    expect(res.status).toBe(400);
+    expect(res.body.field).toBe('file');
   });
 });

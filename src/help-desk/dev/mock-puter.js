@@ -118,7 +118,7 @@ async function dispatch(url, init = {}, who) {
   await new Promise((r) => setTimeout(r, 40 + Math.random() * 60));
   const headers = {};
   const h = new Headers(init.headers || {});
-  for (const k of ['content-type', 'x-file-name']) if (h.get(k)) headers[k] = h.get(k);
+  for (const k of ['content-type', 'x-file-name', 'authorization']) if (h.get(k)) headers[k] = h.get(k);
   headers['x-real-ip'] = '127.0.0.1';
   let body = null;
   let raw = null;
@@ -147,10 +147,16 @@ window.puter = {
     isSignedIn: () => signedIn,
     async signIn() {
       signedIn = true;
+      const url = new URL(location.href);
+      url.searchParams.delete('signedout');
+      history.replaceState(null, '', url);
       return me;
     },
     async signOut() {
       signedIn = false;
+      const url = new URL(location.href);
+      url.searchParams.set('signedout', '');
+      history.replaceState(null, '', url);
     },
     async getUser() {
       if (!signedIn) throw new Error('not signed in');
